@@ -51,7 +51,12 @@ class BaseModel():
     def load_network(self, network, network_label, epoch_label):
         save_filename = '%s_net_%s.pth' % (epoch_label, network_label)
         save_path = os.path.join(self.save_dir, save_filename)
-        network.load_state_dict(torch.load(save_path))
+        state_dict = torch.load(save_path)
+        try:
+            network.load_state_dict(state_dict)
+        except RuntimeError as e:
+            print('Warning: strict load failed for %s at %s. Retrying with strict=False. Error: %s' % (network_label, save_path, str(e)))
+            network.load_state_dict(state_dict, strict=False)
 
     def update_learning_rate():
         pass

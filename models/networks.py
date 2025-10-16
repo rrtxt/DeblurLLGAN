@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 # from torch.nn import init
 import functools
 # from torch.autograd import Variable
@@ -53,6 +54,14 @@ def define_G(input_nc, output_nc, ngf, which_model_netG, norm='batch', use_dropo
     elif which_model_netG == 'unet_256':
         netG = UnetGenerator(input_nc, output_nc, 8, ngf, norm_layer=norm_layer, use_dropout=use_dropout,
                              gpu_ids=gpu_ids, use_parallel=use_parallel, learn_residual=learn_residual)
+    elif which_model_netG == 'image_fusion_resnet_9blocks':
+        netG = ImageGenerator(input_nc, output_nc, ngf, norm_layer=norm_layer, use_dropout=use_dropout, n_blocks=9,
+                               gpu_ids=gpu_ids, use_parallel=use_parallel, learn_residual=learn_residual)
+    elif which_model_netG == 'image_fusion_resnet_6blocks':
+        netG = ImageGenerator(input_nc, output_nc, ngf, norm_layer=norm_layer, use_dropout=use_dropout, n_blocks=6,
+                               gpu_ids=gpu_ids, use_parallel=use_parallel, learn_residual=learn_residual)
+    elif which_model_netG == 'zero_dce_lowlight':
+        netG = LowLightGenerator(input_nc, output_nc, ngf, norm_layer, use_dropout, gpu_ids, use_parallel, learn_residual)
     else:
         raise NotImplementedError('Generator model name [%s] is not recognized' % which_model_netG)
     if len(gpu_ids) > 0:
@@ -327,6 +336,53 @@ class UnetGenerator(nn.Module):
             output = torch.clamp(output, min=-1, max=1)
         return output
 
+class LowLightGenerator(nn.Module):
+    def __init__(self, input_nc=3, output_nc=3, ngf=64, norm='batch', use_dropout=False, gpu_ids=[], use_parallel=True, learn_residual=False):
+        super(LowLightGenerator, self).__init__()
+        assert input_nc == 3, "LowLightGenerator (Zero-DCE based) expects 3 input channels"
+        # output_nc is for the primary enhanced image. The model also outputs A-curves.
+        # We don't explicitly use output_nc to define layer output channels as they are fixed for Zero-DCE.
+        
+        self.gpu_ids = gpu_ids
+        self.use_parallel = use_parallel # Though Zero-DCE might not use nn.DataParallel internally by default here
+
+        self.relu = nn.ReLU(inplace=True)       
+        number_f = 32 # This is fixed in Zero-DCE architecture
+        self.e_conv1 = nn.Conv2d(input_nc,number_f,3,1,1,bias=True) # Use input_nc 
+        self.e_conv2 = nn.Conv2d(number_f,number_f,3,1,1,bias=True) 
+        self.e_conv3 = nn.Conv2d(number_f,number_f,3,1,1,bias=True) 
+        self.e_conv4 = nn.Conv2d(number_f,number_f,3,1,1,bias=True) 
+        self.e_conv5 = nn.Conv2d(number_f*2,number_f,3,1,1,bias=True) 
+        self.e_conv6 = nn.Conv2d(number_f*2,number_f,3,1,1,bias=True) 
+        self.e_conv7 = nn.Conv2d(number_f*2,24,3,1,1,bias=True)         
+        self.maxpool = nn.MaxPool2d(2, stride=2, return_indices=False, ceil_mode=False)
+        self.upsample = nn.UpsamplingBilinear2d(scale_factor=2)
+
+		
+    def forward(self, x):
+        x1 = self.relu(self.e_conv1(x))
+        # p1 = self.maxpool(x1)
+        x2 = self.relu(self.e_conv2(x1))
+        # p2 = self.maxpool(x2)
+        x3 = self.relu(self.e_conv3(x2))
+        # p3 = self.maxpool(x3)
+        x4 = self.relu(self.e_conv4(x3))   
+        x5 = self.relu(self.e_conv5(torch.cat([x3,x4],1)))
+        # x5 = self.upsample(x5)
+        x6 = self.relu(self.e_conv6(torch.cat([x2,x5],1)))      
+        x_r = F.tanh(self.e_conv7(torch.cat([x1,x6],1)))
+        r1,r2,r3,r4,r5,r6,r7,r8 = torch.split(x_r, 3, dim=1)  
+        x = x + r1*(torch.pow(x,2)-x)
+        x = x + r2*(torch.pow(x,2)-x)
+        x = x + r3*(torch.pow(x,2)-x)
+        enhance_image_1 = x + r4*(torch.pow(x,2)-x)		
+        x = enhance_image_1 + r5*(torch.pow(enhance_image_1,2)-enhance_image_1)		
+        x = x + r6*(torch.pow(x,2)-x)	
+        x = x + r7*(torch.pow(x,2)-x)
+        enhance_image = x + r8*(torch.pow(x,2)-x)
+        r = torch.cat([r1,r2,r3,r4,r5,r6,r7,r8],1)
+        return enhance_image_1,enhance_image,r
+
 
 # Defines the submodule with skip connection.
 # X -------------------identity---------------------- X
@@ -461,3 +517,87 @@ class NLayerDiscriminator(nn.Module):
             return nn.parallel.data_parallel(self.model, input, self.gpu_ids)
         else:
             return self.model(input)
+
+
+# Defines the ImageGenerator, architecturally based on ResnetGenerator.
+# This generator is intended to take a 6-channel input (concatenated features
+# from a deblurring module and a low-light enhancement module) and produce
+# a 3-channel output image.
+class ImageGenerator(nn.Module):
+    def __init__(
+            self, input_nc, output_nc, ngf=64, norm_layer=nn.BatchNorm2d, use_dropout=False,
+            n_blocks=9, gpu_ids=[], use_parallel=True, learn_residual=False, padding_type='reflect'): # Defaulted to 9 blocks
+        assert (n_blocks >= 0)
+        super(ImageGenerator, self).__init__()
+        self.input_nc = input_nc
+        self.output_nc = output_nc
+        self.ngf = ngf
+        self.gpu_ids = gpu_ids
+        self.use_parallel = use_parallel
+        self.learn_residual = learn_residual
+
+        if type(norm_layer) == functools.partial:
+            use_bias = norm_layer.func == nn.InstanceNorm2d
+        else:
+            use_bias = norm_layer == nn.InstanceNorm2d
+
+        model = [
+            nn.ReflectionPad2d(3),
+            nn.Conv2d(input_nc, ngf, kernel_size=7, padding=0, bias=use_bias),
+            norm_layer(ngf),
+            nn.ReLU(True)
+        ]
+
+        n_downsampling = 2
+        model += [
+            nn.Conv2d(ngf, ngf * 2, kernel_size=3, stride=2, padding=1, bias=use_bias),
+            norm_layer(ngf * 2),
+            nn.ReLU(True),
+
+            nn.Conv2d(ngf * 2, ngf * 4, kernel_size=3, stride=2, padding=1, bias=use_bias),
+            norm_layer(ngf * 4),
+            nn.ReLU(True)
+        ]
+
+        mult = 2**n_downsampling
+        for i in range(n_blocks):
+            model += [
+                ResnetBlock(ngf * mult, padding_type=padding_type, norm_layer=norm_layer, use_dropout=use_dropout, use_bias=use_bias)
+            ]
+
+        model += [
+            nn.ConvTranspose2d(ngf * mult, int(ngf * mult / 2), kernel_size=3, stride=2, padding=1, output_padding=1, bias=use_bias),
+            norm_layer(int(ngf * mult / 2)),
+            nn.ReLU(True),
+
+            nn.ConvTranspose2d(int(ngf * mult / 2), ngf, kernel_size=3, stride=2, padding=1, output_padding=1, bias=use_bias),
+            norm_layer(ngf),
+            nn.ReLU(True),
+        ]
+
+        model += [
+            nn.ReflectionPad2d(3),
+            nn.Conv2d(ngf, output_nc, kernel_size=7, padding=0),
+            nn.Tanh()
+        ]
+
+        self.model = nn.Sequential(*model)
+
+    def forward(self, input):
+        if self.gpu_ids and isinstance(input.data, torch.cuda.FloatTensor) and self.use_parallel:
+            output = nn.parallel.data_parallel(self.model, input, self.gpu_ids)
+        else:
+            output = self.model(input)
+        if self.learn_residual:
+            # Assuming learn_residual is for an input of the same channel depth as output
+            # For 6-channel input and 3-channel output, direct addition isn't typical for residual.
+            # If residual is desired, it might be on an intermediate 3-channel feature map
+            # or the input might need processing to match output channels before adding.
+            # For now, keeping original logic but noting this complexity.
+            # Consider disabling learn_residual or adapting if input/output channels differ.
+            if self.input_nc == self.output_nc:
+                 output = input + output
+                 output = torch.clamp(output, min=-1, max=1)
+            # else:
+            #     print("Warning: learn_residual=True but input_nc != output_nc. Residual connection skipped.")
+        return output

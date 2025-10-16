@@ -16,17 +16,17 @@ class BaseOptions():
 		self.parser.add_argument('--fineSize', type=int, default=256, help='then crop to this size')
 		self.parser.add_argument('--input_nc', type=int, default=3, help='# of input image channels')
 		self.parser.add_argument('--output_nc', type=int, default=3, help='# of output image channels')
-		self.parser.add_argument('--ngf', type=int, default=64, help='# of gen filters in first conv layer')
+		self.parser.add_argument('--ngf', type=int, default=64, help='# of gen filters in first conv layer for the main generator (ImageG in triple-generator setup)')
 		self.parser.add_argument('--ndf', type=int, default=64, help='# of discrim filters in first conv layer')
 		self.parser.add_argument('--which_model_netD', type=str, default='basic', help='selects model to use for netD')
-		self.parser.add_argument('--which_model_netG', type=str, default='resnet_9blocks', help='selects model to use for netG')
+		self.parser.add_argument('--which_model_netG', type=str, default='resnet_9blocks', help='selects model for the main generator (ImageG in triple-generator setup)')
 		self.parser.add_argument('--learn_residual', action='store_true', help='if specified, model would learn only the residual to the input')
 		self.parser.add_argument('--gan_type', type=str, default='wgan-gp', help='wgan-gp : Wasserstein GAN with Gradient Penalty, lsgan : Least Sqaures GAN, gan : Vanilla GAN')
 		self.parser.add_argument('--n_layers_D', type=int, default=3, help='only used if which_model_netD==n_layers')
 		self.parser.add_argument('--gpu_ids', type=str, default='0', help='gpu ids: e.g. 0  0,1,2, 0,2. use -1 for CPU')
 		self.parser.add_argument('--name', type=str, default='experiment_name', help='name of the experiment. It decides where to store samples and models')
 		self.parser.add_argument('--dataset_mode', type=str, default='aligned', help='chooses how datasets are loaded. [unaligned | aligned | single]')
-		self.parser.add_argument('--model', type=str, default='content_gan', help='chooses which model to use. pix2pix, test, content_gan')
+		self.parser.add_argument('--model', type=str, default='content_gan', help='chooses which model framework to use. e.g., conditional_gan, cycle_gan, test')
 		self.parser.add_argument('--which_direction', type=str, default='AtoB', help='AtoB or BtoA')
 		self.parser.add_argument('--nThreads', default=2, type=int, help='# threads for loading data')
 		self.parser.add_argument('--checkpoints_dir', type=str, default='./checkpoints', help='models are saved here')
@@ -35,6 +35,7 @@ class BaseOptions():
 		self.parser.add_argument('--display_winsize', type=int, default=256,  help='display window size')
 		self.parser.add_argument('--display_id', type=int, default=1, help='window id of the web display')
 		self.parser.add_argument('--display_port', type=int, default=8097, help='visdom port of the web display')
+		self.parser.add_argument('--display_server', type=str, default='http://visdom', help='visdom server URL')
 		self.parser.add_argument('--display_single_pane_ncols', type=int, default=0, help='if positive, display all images in a single visdom web panel with certain number of images per row.')
 		self.parser.add_argument('--no_dropout', action='store_true', help='no dropout for the generator')
 		self.parser.add_argument('--max_dataset_size', type=int, default=float("inf"), help='Maximum number of samples allowed per dataset. If the dataset directory contains more than max_dataset_size, only a subset is loaded.')
@@ -56,9 +57,11 @@ class BaseOptions():
 			if id >= 0:
 				self.opt.gpu_ids.append(id)
 
-		# set gpu ids
-		if len(self.opt.gpu_ids) > 0:
+		# set gpu ids (fall back to CPU if CUDA not available or -1 specified)
+		if torch.cuda.is_available() and len(self.opt.gpu_ids) > 0:
 			torch.cuda.set_device(self.opt.gpu_ids[0])
+		else:
+			self.opt.gpu_ids = []
 
 		args = vars(self.opt)
 

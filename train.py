@@ -3,13 +3,17 @@ from options.train_options import TrainOptions
 from data.data_loader import CreateDataLoader
 from models.models import create_model
 from util.visualizer import Visualizer
-from util.metrics import PSNR, SSIM
+from util.metrics import PSNR, SSIM, RMSE
 from multiprocessing import freeze_support
+import pandas as pd
+import os
 
 def train(opt, data_loader, model, visualizer):
 	dataset = data_loader.load_data()
 	dataset_size = len(data_loader)
 	print('#training images = %d' % dataset_size)
+	rmseMetrics = []
+	psnrMetrics = []
 	total_steps = 0
 	for epoch in range(opt.epoch_count, opt.niter + opt.niter_decay + 1):
 		epoch_start_time = time.time()
@@ -23,8 +27,12 @@ def train(opt, data_loader, model, visualizer):
 
 			if total_steps % opt.display_freq == 0:
 				results = model.get_current_visuals()
-				psnrMetric = PSNR(results['Restored_Train'], results['Sharp_Train'])
-				print('PSNR on Train = %f' % psnrMetric)
+				psnrMetric = PSNR(results['Stage3_Final_fake_B'], results['Target_real_B'])
+				rmseMetric = RMSE(results['Stage3_Final_fake_B'], results['Target_real_B'])
+				psnrMetrics.append(psnrMetric)
+				rmseMetrics.append(rmseMetric)
+				print('PSNR on Train (Final_fake_B vs Target_real_B) = %f' % psnrMetric)
+				print('RMSE on Train (Final_fake_B vs Target_real_B) = %f' % rmseMetric)
 				visualizer.display_current_results(results, epoch)
 
 			if total_steps % opt.print_freq == 0:
@@ -47,7 +55,14 @@ def train(opt, data_loader, model, visualizer):
 
 		if epoch > opt.niter:
 			model.update_learning_rate()
-
+	
+	# Save training summary at the end
+	print('Training completed. Saving training summary...')
+	df = pd.DataFrame({'epoch': range(len(psnrMetrics)), 'PSNR': psnrMetrics, 'RMSE': rmseMetrics})
+	summary_path = os.path.join(opt.checkpoints_dir, opt.name, 'logs', 'training_summary.xlsx')
+	print(f"Saving training performance summary to {summary_path}")
+	df.to_excel(summary_path, index=False)
+	visualizer.save_log_summary()
 
 if __name__ == '__main__':
 	freeze_support()
@@ -55,7 +70,7 @@ if __name__ == '__main__':
 	# python train.py --dataroot /.path_to_your_data --learn_residual --resize_or_crop crop --fineSize CROP_SIZE (we used 256)
 
 	opt = TrainOptions().parse()
-	opt.dataroot = 'D:\Photos\TrainingData\BlurredSharp\combined'
+	# opt.dataroot = 'D:\Photos\TrainingData\BlurredSharp\combined'
 	opt.learn_residual = True
 	opt.resize_or_crop = "crop"
 	opt.fineSize = 256
@@ -67,6 +82,12 @@ if __name__ == '__main__':
 
 	# default = 100
 	opt.print_freq = 20
+	
+	# Handle logging options
+	if opt.no_csv:
+		opt.save_csv = False
+	if opt.no_backup:
+		opt.backup_logs = False
 
 	data_loader = CreateDataLoader(opt)
 	model = create_model(opt)

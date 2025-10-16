@@ -15,11 +15,13 @@ class TestModel(BaseModel):
         super(TestModel, self).__init__(opt)
         self.input_A = self.Tensor(opt.batchSize, opt.input_nc, opt.fineSize, opt.fineSize)
 
-        self.netG = networks.define_G(opt.input_nc, opt.output_nc, opt.ngf,
+        # If trained ImageG expects 6 channels (e.g., concat of deblur+LL), allow overriding via input_nc_image
+        input_nc_image = getattr(opt, 'input_nc_image', opt.input_nc)
+        self.netG = networks.define_G(input_nc_image, opt.output_nc, opt.ngf,
                                       opt.which_model_netG, opt.norm, not opt.no_dropout, self.gpu_ids, False,
                                       opt.learn_residual)
         which_epoch = opt.which_epoch
-        self.load_network(self.netG, 'G', which_epoch)
+        self.load_network(self.netG, 'ImageG', which_epoch)
 
         print('---------- Networks initialized -------------')
         networks.print_network(self.netG)
@@ -30,6 +32,9 @@ class TestModel(BaseModel):
         input_A = input['A']
         temp = self.input_A.clone()
         temp.resize_(input_A.size()).copy_(input_A)
+        # If the generator expects 6 channels but input is 3-channel, duplicate to 6
+        if self.input_A.size(1) == 3 and self.opt.input_nc == 6:
+            temp = torch.cat([temp, temp], dim=1)
         self.input_A = temp
         self.image_paths = input['A_paths']
 

@@ -1,0 +1,27 @@
+version: "3.8"
+services: 
+  train:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ./datasets:/workspace/datasets
+      - ./checkpoints:/workspace/DeblurLLGAN/checkpoints
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    stdin_open: true
+    tty: true
+    depends_on:
+      - visdom
+  
+  visdom:
+    image: ndiy/visdom:latest
+    ports:
+      - "8097:8097"
+    command: python -m visdom.server -port 8097
+
